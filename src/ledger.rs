@@ -78,7 +78,7 @@ pub(crate) async fn claim(n: usize) {
 			WAITING.fetch_sub(1, Ordering::AcqRel);
 		}
 	}
-	WAITING.fetch_add(1, Ordering::AcqRel);
+	WAITING.fetch_add(1, Ordering::SeqCst);
 	let _waiting = Waiting;
 	loop {
 		let mut released = pin!(RELEASED.notified());
@@ -101,12 +101,15 @@ fn drained(fd: BorrowedFd<'_>) -> bool {
 pub(crate) struct Debt(AtomicUsize);
 impl Debt {
 	pub(crate) fn incur(&self, n: usize) {
-		self.0.fetch_add(n, Ordering::AcqRel);
+		self.0.fetch_add(n, Ordering::SeqCst);
+		if WAITING.load(Ordering::SeqCst) != 0 {
+			RELEASED.notify_waiters();
+		}
 	}
 
 	/// only what was owed before the check is paid, anything sent since may still be queued
 	pub(crate) fn settle(&self, fd: BorrowedFd<'_>) -> bool {
-		let owed = self.0.load(Ordering::Acquire);
+		let owed = self.0.load(Ordering::SeqCst);
 		if owed == 0 {
 			return true;
 		}

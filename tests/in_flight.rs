@@ -324,3 +324,32 @@ async fn a_message_bigger_than_the_budget_still_goes() {
 	let (_cargo, cargo, _) = stalled();
 	assert_budget_free(&cargo).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn racing_senders_never_strand_a_queued_message() {
+	let _serial = serial().await;
+	let (_cargo, cargo, _) = stalled();
+	let receivers: Vec<_> = (0..4).map(|_| stalled()).collect();
+	for (_, _, s) in &receivers {
+		s.permits.add_permits(usize::MAX >> 4);
+	}
+
+	let senders: Vec<_> = (0..32)
+		.map(|i| {
+			let (r, cargo) = (receivers[i % 4].1.clone(), cargo.clone());
+			tokio::spawn(async move {
+				for seq in 0..100 {
+					// big enough that two of them never fit in the budget together
+					assert!(r.send(carrying(seq, BUDGET - 4, &cargo)).await.is_ok());
+				}
+			})
+		})
+		.collect();
+	for sender in senders {
+		within("the sender", sender).await.unwrap();
+	}
+	for (_, _, s) in &receivers {
+		s.until_seen(800).await;
+	}
+	assert_budget_free(&cargo).await;
+}

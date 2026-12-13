@@ -387,7 +387,7 @@ impl Client {
 	/// pushes one message, waiting if the ref's outbound queue is full
 	///
 	/// tries the non-blocking path first purely so backpressure can be *counted*: a
-	/// `Full` here means this send found the socket and the 8-slot queue both full. It
+	/// `Full` here means this send found the socket and the queue both full. It
 	/// then parks on `send` rather than spinning, so a squeezed sender costs a wakeup
 	/// instead of a core
 	async fn send(&self, message: Message, backpressured: &mut u64) -> bool {
@@ -830,7 +830,7 @@ async fn parent_main(args: Vec<String>) {
 			);
 		}
 	}
-	println!("  'backpres' is the share of sends that found the socket and the ref's 8-slot");
+	println!("  'backpres' is the share of sends that found the socket and the ref's");
 	println!("  queue both full, and had to wait for room.");
 
 	// ---- descriptor churn under sustained capability passing

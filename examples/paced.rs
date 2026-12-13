@@ -408,7 +408,7 @@ async fn parent_main(args: Vec<String>) {
 		m
 	};
 
-	// send one message, waiting if the ref's 8-slot queue is full
+	// send one message, waiting if the ref's queue is full
 	let push = |m: Message| async { server.send(m).await.is_ok() };
 
 	// ---- warmup: fault in pages, and hand the server a reply ref so caps=0 can work

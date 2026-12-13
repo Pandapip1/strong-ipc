@@ -23,8 +23,8 @@ use std::{
 };
 use tokio::sync::mpsc;
 
-/// how many messages may wait here before a sender is told to back off
-const DEPTH: usize = 8;
+/// deep enough to ride out a burst, since callers tend to drop what `Full` hands back
+const DEPTH: usize = 1024;
 
 pub(crate) struct Outbox {
 	sender: mpsc::Sender<Message>,

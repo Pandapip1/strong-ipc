@@ -197,10 +197,6 @@ async fn a_stalled_receiver_holds_the_sender_to_its_budget() {
 
 	// without the budget all 63 unread messages would be sitting here
 	assert_within_budget(kernel_in_flight(&probe).saturating_sub(baseline));
-	assert!(
-		!sender.is_finished(),
-		"the sender should be waiting for room"
-	);
 
 	s.permits.add_permits(1000);
 	s.until_seen(64).await;
@@ -270,6 +266,24 @@ async fn try_send_queues_past_the_budget_instead_of_failing() {
 		sent,
 		"messages without fds overtook ones waiting on the budget"
 	);
+	assert_budget_free(&cargo).await;
+}
+
+#[tokio::test]
+async fn a_burst_past_the_budget_is_queued_not_refused() {
+	let _serial = serial().await;
+	let (_node, target, s) = stalled();
+	let (_cargo, cargo, _) = stalled();
+
+	for seq in 0..200 {
+		target
+			.try_send(carrying(seq, 1, &cargo))
+			.unwrap_or_else(|e| panic!("refused at {seq}: {e}"));
+	}
+
+	s.permits.add_permits(1000);
+	s.until_seen(200).await;
+	assert_eq!(s.seen(), (0..200).map(|seq| (seq, 1)).collect::<Vec<_>>());
 	assert_budget_free(&cargo).await;
 }
 

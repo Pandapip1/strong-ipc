@@ -22,8 +22,8 @@ use smallvec::SmallVec;
 use std::fs::read_to_string;
 use std::io::{Stderr, stderr, stdout};
 use std::sync::{
-	OnceLock,
-	atomic::{AtomicBool, Ordering},
+	Mutex, MutexGuard, OnceLock, PoisonError,
+	atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::{
 	io::{IoSlice, IoSliceMut},
@@ -49,10 +49,10 @@ pub const EXPECTED_ANCILLARY_BUFFER_SIZE: usize =
 
 /// the receive-side buffer, sized for the largest message the kernel will ever deliver
 ///
-/// about a kilobyte per connection, which is cheap, and it makes `MSG_CTRUNC` structurally
-/// impossible. That matters more here than the memory does: a truncated control message
-/// means the kernel dropped descriptors, and in a capability system a silently dropped
-/// descriptor is a capability that vanished with no error anywhere
+/// about a kilobyte per message being handled, which is cheap, and it makes `MSG_CTRUNC`
+/// structurally impossible. That matters more here than the memory does: a truncated
+/// control message means the kernel dropped descriptors, and in a capability system a
+/// silently dropped descriptor is a capability that vanished with no error anywhere
 pub(crate) const MAX_ANCILLARY_BUFFER_SIZE: usize =
 	rustix::cmsg_space!(ScmRights(MAX_FDS), ScmCredentials(1));
 
@@ -64,10 +64,10 @@ pub(crate) const MAX_ANCILLARY_BUFFER_SIZE: usize =
 ///
 /// because no accepted send can exceed it, a receive buffer of this size can never be
 /// truncated. That is what lets the receive path be a single `recvmsg` with no size probe
-/// in front of it, and what keeps the cost per node fixed rather than per-peer.
+/// in front of it.
 ///
-/// the memory is per *connection*, so at thousands of nodes this is the number that
-/// decides your footprint: 8 KiB × 1000 nodes is 8 MiB. Raising it is a linear cost.
+/// the memory is per message being *handled*, since nodes share their receive buffers and
+/// an idle one holds none. Raising it costs that much more for every handler running at once.
 ///
 /// it is deliberately small. A capability system's answer to a large payload is not a
 /// larger payload — it is a `memfd` or dmabuf attached with [`crate::Message::add_fd`],
@@ -350,6 +350,55 @@ impl Received {
 	}
 }
 
+const SPARE_SHARDS: usize = 16;
+/// per shard, so at most a bit over a megabyte sits spare
+const MAX_SPARES: usize = 8;
+
+/// aligned so that neighbouring shards don't fight over a cache line
+#[repr(align(128))]
+struct SpareShard(Mutex<Vec<Box<RecvBuffer>>>);
+static SPARES: [SpareShard; SPARE_SHARDS] =
+	[const { SpareShard(Mutex::new(Vec::new())) }; SPARE_SHARDS];
+
+/// each thread sticks to one shard, a task that moved gives its buffer back to the new one
+fn spares() -> MutexGuard<'static, Vec<Box<RecvBuffer>>> {
+	static NEXT: AtomicUsize = AtomicUsize::new(0);
+	thread_local! {
+		static SHARD: usize = NEXT.fetch_add(1, Ordering::Relaxed) % SPARE_SHARDS;
+	}
+	SPARES[SHARD.with(|s| *s)]
+		.0
+		.lock()
+		.unwrap_or_else(PoisonError::into_inner)
+}
+
+/// what a message is read into, shared so that only nodes handling one pay for it
+///
+/// taking one never waits, handlers can wait on each other and a limit would deadlock them.
+/// one that isn't given back, like when a handler is aborted, is just freed
+pub(crate) struct RecvBuffer {
+	pub data: [u8; MAX_MESSAGE_SIZE],
+	control: [MaybeUninit<u8>; MAX_ANCILLARY_BUFFER_SIZE],
+}
+impl RecvBuffer {
+	fn take() -> Box<Self> {
+		let spare = spares().pop();
+		spare.unwrap_or_else(|| {
+			Box::new(Self {
+				data: [0; MAX_MESSAGE_SIZE],
+				control: [MaybeUninit::uninit(); MAX_ANCILLARY_BUFFER_SIZE],
+			})
+		})
+	}
+
+	pub(crate) fn give_back(self: Box<Self>) {
+		let mut spares = spares();
+		if spares.len() < MAX_SPARES {
+			spares.push(self);
+		}
+	}
+}
+
 /// one non-blocking `recvmsg`
 pub(crate) fn recv_now(
 	fd: BorrowedFd<'_>,
@@ -472,11 +521,8 @@ impl Reactive {
 
 	/// receives the next message
 	///
-	/// one syscall, no size probe: `buf` is always [`MAX_MESSAGE_SIZE`] and no accepted
-	/// send can exceed that, so a message from a peer using this crate always fits.
-	/// `MSG_TRUNC` is still requested so that a peer *not* using this crate — which the
-	/// kernel would let send up to `SO_SNDBUF` — is detected rather than silently
-	/// delivering a shortened payload
+	/// holds `buf` for the whole wait, so it's for a one off read, a node wants
+	/// [`Reactive::recv_shared`]
 	pub(crate) async fn recv(
 		&self,
 		buf: &mut [u8],
@@ -487,6 +533,27 @@ impl Reactive {
 			match guard.try_io(|inner| recv_now(inner.get_ref().as_fd(), buf, control_space)) {
 				Ok(result) => return result,
 				Err(_would_block) => continue,
+			}
+		}
+	}
+
+	/// receives the next message into a shared buffer, only taken once there is something to read
+	///
+	/// one syscall, no size probe: the buffer is always [`MAX_MESSAGE_SIZE`] and no accepted
+	/// send can exceed that, so a message from a peer using this crate always fits.
+	/// `MSG_TRUNC` is still requested so that a peer *not* using this crate — which the
+	/// kernel would let send up to `SO_SNDBUF` — is detected rather than silently
+	/// delivering a shortened payload
+	pub(crate) async fn recv_shared(&self) -> std::io::Result<(Box<RecvBuffer>, Received)> {
+		loop {
+			let mut guard = self.io.readable().await?;
+			let mut buf = RecvBuffer::take();
+			match guard
+				.try_io(|inner| recv_now(inner.get_ref().as_fd(), &mut buf.data, &mut buf.control))
+			{
+				Ok(result) => return result.map(|received| (buf, received)),
+				// readiness stays set after a read, so running dry always ends up here
+				Err(_would_block) => buf.give_back(),
 			}
 		}
 	}

@@ -5,10 +5,10 @@ use crate::{
 	death::{Death, DeathNotifier},
 	error::NodeError,
 	message::FdVec,
-	wire::{self, MAX_ANCILLARY_BUFFER_SIZE, MAX_MESSAGE_SIZE, Reactive, maximize_fd_limit_lazy},
+	wire::{self, MAX_MESSAGE_SIZE, Reactive, maximize_fd_limit_lazy},
 };
 use rustix::net::UCred;
-use std::{mem::MaybeUninit, ops::Deref, os::fd::AsFd, sync::Arc};
+use std::{ops::Deref, os::fd::AsFd, sync::Arc};
 use tokio_util::task::AbortOnDrop;
 
 pub trait Handler: Send + Sync + 'static {
@@ -221,34 +221,38 @@ impl<H: Handler> Deref for Node<H> {
 /// to feed a handler. `Ok` means the peer hung up, not an error, though that's just a
 /// zero-length read, same as an empty message, so sending one looks like a disconnect.
 ///
-/// both buffers are fixed and neither can be overrun by a peer using this crate:
-/// [`MAX_MESSAGE_SIZE`] is refused at send, and the control buffer is sized for
+/// the buffer is a fixed size and can't be overrun by a peer using this crate:
+/// [`MAX_MESSAGE_SIZE`] is refused at send, and the control half is sized for
 /// `MAX_FDS`. That is what makes the receive path one syscall with no size probe in
-/// front of it, and what keeps the per-node footprint a constant.
+/// front of it, and what lets every node share the same few buffers.
 ///
 /// a peer *not* using this crate is a different matter — the kernel would let it send up
 /// to `SO_SNDBUF` — so `MSG_TRUNC` is still requested and an oversized message is
 /// reported and dropped rather than delivered as a silently shortened payload
 async fn recv_loop<H: Handler>(handler: Arc<H>, socket: Reactive) -> std::io::Result<()> {
-	let mut buf = vec![0u8; MAX_MESSAGE_SIZE];
-	let mut control = vec![MaybeUninit::uninit(); MAX_ANCILLARY_BUFFER_SIZE];
-
 	loop {
-		let received = socket.recv(&mut buf, &mut control).await?;
+		let (mut buf, received) = socket.recv_shared().await?;
 		if received.bytes == 0 {
+			buf.give_back();
 			return Ok(());
 		}
-		if received.truncated(buf.len()) {
+		if received.truncated(buf.data.len()) {
 			// only reachable from a peer that isn't going through `Ref::try_send`
 			eprintln!(
 				"strong-ipc: dropped a {} B message from a peer ignoring the {} B limit",
 				received.bytes, MAX_MESSAGE_SIZE
 			);
+			buf.give_back();
 			continue;
 		}
 
 		handler
-			.handle(&mut buf[..received.bytes], received.fds, received.creds)
+			.handle(
+				&mut buf.data[..received.bytes],
+				received.fds,
+				received.creds,
+			)
 			.await;
+		buf.give_back();
 	}
 }

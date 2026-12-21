@@ -11,16 +11,21 @@
 //! [`Message`]: crate::Message
 //! [`Ref`]: crate::Ref
 
+mod authority;
+pub(crate) mod credentials;
+use credentials::UCred;
+mod frame;
+mod descriptors;
+
 use crate::message::{FdVec, Message};
 use rustix::event::{PollFd, PollFlags, Timespec};
 use rustix::net::{
-	self, AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags,
-	SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketAddrUnix, SocketFlags, SocketType,
-	UCred,
+	self, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags,
+	SendAncillaryBuffer, SendAncillaryMessage, SocketType,
 };
 use smallvec::SmallVec;
 use std::fs::read_to_string;
-use std::io::{Stderr, stderr, stdout};
+use std::io::{stderr, stdout};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
 	io::{IoSlice, IoSliceMut},
@@ -33,6 +38,8 @@ use tokio::io::{Interest, unix::AsyncFd};
 /// the kernel's `SCM_MAX_FD` — the most descriptors one `SCM_RIGHTS` block can carry
 pub const MAX_FDS: usize = 253;
 
+const CAPABILITY_TYPE: SocketType = SocketType::STREAM;
+
 /// how many descriptors a message is expected to carry in the common case
 ///
 /// sizes the inline capacity of [`crate::FdVec`] and `Message`'s descriptor list, and the
@@ -42,7 +49,7 @@ pub(crate) const EXPECTED_FDS: usize = 8;
 
 /// the send-side stack buffer: enough for `EXPECTED_FDS` (8) descriptors plus credentials
 pub const EXPECTED_ANCILLARY_BUFFER_SIZE: usize =
-	rustix::cmsg_space!(ScmRights(EXPECTED_FDS), ScmCredentials(1));
+	rustix::cmsg_space!(ScmRights(EXPECTED_FDS)) + credentials::SPACE;
 
 /// the receive-side buffer, sized for the largest message the kernel will ever deliver
 ///
@@ -51,7 +58,7 @@ pub const EXPECTED_ANCILLARY_BUFFER_SIZE: usize =
 /// means the kernel dropped descriptors, and in a capability system a silently dropped
 /// descriptor is a capability that vanished with no error anywhere
 pub(crate) const MAX_ANCILLARY_BUFFER_SIZE: usize =
-	rustix::cmsg_space!(ScmRights(MAX_FDS), ScmCredentials(1));
+	rustix::cmsg_space!(ScmRights(MAX_FDS)) + credentials::SPACE;
 
 /// the largest payload a [`Message`] may carry — **the one number to tune**
 ///
@@ -199,59 +206,32 @@ pub fn maximize_fd_limit_lazy() {
 	}
 
 	match maximize_fd_limit() {
-		Ok(v) => {
+		Ok(_) => {
 			MAXIMIZED_FD_LIMIT.store(true, Ordering::Relaxed);
 		}
 		Err(_) => todo!(),
 	}
 }
 
-fn flags_for_send() -> SendFlags {
-	// DONTWAIT so this never parks the caller; NOSIGNAL so a dead peer surfaces as EPIPE
-	// instead of killing the process; EOR to mark the record boundary, which is what
-	// tokio-seqpacket did and what SOCK_SEQPACKET semantics call for
-	SendFlags::DONTWAIT | SendFlags::NOSIGNAL | SendFlags::EOR
-}
-
-/// a connected `SOCK_SEQPACKET` pair, both ends non-blocking and close-on-exec
+/// a connected `SOCK_STREAM` pair, both ends non-blocking and close-on-exec
 pub(crate) fn socketpair() -> std::io::Result<(OwnedFd, OwnedFd)> {
-	Ok(net::socketpair(
-		AddressFamily::UNIX,
-		SocketType::SEQPACKET,
-		SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
-		None,
-	)?)
+	let (tx, rx) = std::os::unix::net::UnixStream::pair()?;
+	tx.set_nonblocking(true)?;
+	rx.set_nonblocking(true)?;
+	Ok((tx.into(), rx.into()))
 }
 
-/// binds a listening socket at `path`
-///
-/// deliberately does not unlink an existing path first: a stale socket left by a crash
-/// fails with `AddrInUse` rather than being clobbered, since replacing it could yank the
-/// path out from under something still alive
-pub(crate) fn bind(path: &Path) -> std::io::Result<OwnedFd> {
-	let addr = SocketAddrUnix::new(path)?;
-	let fd = net::socket_with(
-		AddressFamily::UNIX,
-		SocketType::SEQPACKET,
-		SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
-		None,
-	)?;
-	net::bind(&fd, &addr)?;
-	net::listen(&fd, 128)?;
-	Ok(fd)
+pub(crate) fn bind(path: &Path) -> std::io::Result<tokio::net::UnixListener> {
+	tokio::net::UnixListener::bind(path)
 }
 
-/// connects to a bound socket at `path`
-pub(crate) fn connect(path: &Path) -> std::io::Result<OwnedFd> {
-	let addr = SocketAddrUnix::new(path)?;
-	let fd = net::socket_with(
-		AddressFamily::UNIX,
-		SocketType::SEQPACKET,
-		SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
-		None,
-	)?;
-	net::connect(&fd, &addr)?;
-	Ok(fd)
+pub(crate) async fn connect(path: &Path) -> std::io::Result<OwnedFd> {
+	let stream = tokio::net::UnixStream::connect(path).await?;
+	stream.async_io(Interest::READABLE, || authority::receive(stream.as_fd(), CAPABILITY_TYPE)).await
+}
+
+pub(crate) async fn publish(stream: &tokio::net::UnixStream, fd: BorrowedFd<'_>) -> std::io::Result<()> {
+	stream.async_io(Interest::WRITABLE, || authority::open(stream.as_fd(), fd, descriptors::SEND_FLAGS)).await
 }
 
 /// one non-blocking `sendmsg`, straight to the kernel
@@ -262,20 +242,20 @@ pub(crate) fn connect(path: &Path) -> std::io::Result<OwnedFd> {
 ///
 /// the ancillary buffer is sized from the *actual* descriptor count rather than a fixed
 /// `EXPECTED_FDS` allowance, which is what lets [`MAX_FDS`] mean what it says
-pub(crate) fn send_now(fd: BorrowedFd<'_>, message: &Message) -> std::io::Result<()> {
-	let iov = [IoSlice::new(message.data())];
+pub(crate) fn send_now(fd: BorrowedFd<'_>, message: &Message) -> std::io::Result<(bool, usize)> {
+	let header = u32::try_from(message.data().len()).map_err(std::io::Error::other)?.to_be_bytes();
+	let mut frame = frame::PendingFrame::new(&header, message.data())?;
+	let complete = frame.send_part(|parts, attach| send_part(fd, parts, message, attach))?;
+	Ok((complete, frame.written()))
+}
+
+fn send_part(fd: BorrowedFd<'_>, iov: &[IoSlice<'_>], message: &Message, attach: bool) -> std::io::Result<usize> {
 
 	// no descriptors means no control message at all. building an empty `SCM_RIGHTS`
 	// block instead would put 16 bytes of nothing on the wire and hand the receiver a
 	// spurious empty-descriptor-list to unpack
-	if message.fds().is_empty() {
-		net::sendmsg(
-			fd,
-			&iov,
-			&mut SendAncillaryBuffer::default(),
-			flags_for_send(),
-		)?;
-		return Ok(());
+	if !attach || message.fds().is_empty() {
+		return Ok(net::sendmsg(fd, iov, &mut SendAncillaryBuffer::default(), descriptors::SEND_FLAGS)?);
 	}
 
 	let borrowed: SmallVec<[BorrowedFd<'_>; EXPECTED_FDS]> =
@@ -302,8 +282,7 @@ pub(crate) fn send_now(fd: BorrowedFd<'_>, message: &Message) -> std::io::Result
 			),
 		));
 	}
-	net::sendmsg(fd, &iov, &mut control, flags_for_send())?;
-	Ok(())
+	Ok(net::sendmsg(fd, iov, &mut control, descriptors::SEND_FLAGS)?)
 }
 
 /// what came off the wire
@@ -316,13 +295,6 @@ pub(crate) struct Received {
 	pub bytes: usize,
 	pub fds: FdVec,
 	pub creds: Option<UCred>,
-}
-
-impl Received {
-	/// did the payload not fit in the buffer it was read into?
-	pub fn truncated(&self, buffer_len: usize) -> bool {
-		self.bytes > buffer_len
-	}
 }
 
 /// one non-blocking `recvmsg`
@@ -339,48 +311,26 @@ pub(crate) fn recv_now(
 		fd,
 		&mut iov,
 		&mut ancillary,
-		RecvFlags::CMSG_CLOEXEC | RecvFlags::TRUNC,
+		descriptors::RECV_FLAGS | RecvFlags::DONTWAIT,
 	)?;
 
 	let mut fds = FdVec::new();
 	let mut creds = None;
 	for ancillary_message in ancillary.drain() {
 		match ancillary_message {
-			RecvAncillaryMessage::ScmRights(received) => fds.extend(received),
-			RecvAncillaryMessage::ScmCredentials(c) => creds = Some(c),
-			_ => (),
+			RecvAncillaryMessage::ScmRights(received) => descriptors::collect(&mut fds, received)?,
+			other => { if let Some(c) = credentials::decode(other) { creds = Some(c); } },
 		}
 	}
-	debug_assert!(
-		!msg.flags.contains(ReturnFlags::CTRUNC),
-		"control buffer too small — descriptors were dropped by the kernel"
-	);
+	if msg.flags.contains(ReturnFlags::CTRUNC) {
+		return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "truncated descriptor transfer"));
+	}
+
 	Ok(Received {
 		bytes: msg.bytes,
 		fds,
 		creds,
 	})
-}
-
-/// accepts one pending connection, non-blocking
-pub(crate) fn accept_now(fd: BorrowedFd<'_>) -> std::io::Result<OwnedFd> {
-	Ok(net::accept_with(
-		fd,
-		SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
-	)?)
-}
-
-/// asks the kernel to stamp every incoming message with the sender's credentials
-///
-/// `SO_PASSCRED` is set by the *receiver*, and the kernel then attaches `SCM_CREDENTIALS`
-/// to everything arriving on the socket — the sender does nothing and cannot opt out or
-/// forge them. That is what makes the credentials worth having: they are the kernel's
-/// word, not the peer's.
-///
-/// best-effort: a socket that refuses the option simply reports `None` credentials rather
-/// than failing to receive
-pub(crate) fn enable_credentials(fd: BorrowedFd<'_>) {
-	let _ = net::sockopt::set_socket_passcred(fd, true);
 }
 
 /// is the far end of this connected socket gone?
@@ -430,17 +380,28 @@ impl Reactive {
 		})
 	}
 
+	pub(crate) async fn open_holder(&self, endpoint: BorrowedFd<'_>) -> std::io::Result<()> {
+		self.io.async_io(Interest::WRITABLE, |fd| authority::open(fd.as_fd(), endpoint, descriptors::SEND_FLAGS)).await
+	}
+
+	pub(crate) async fn accept_holder(&self) -> std::io::Result<OwnedFd> {
+		self.io.async_io(Interest::READABLE, |fd| authority::receive(fd.as_fd(), CAPABILITY_TYPE)).await
+	}
+
 	/// waits for room, then sends
 	///
 	/// the same `send_now` the inline fast path uses, with readiness in front of it
-	pub(crate) async fn send(&self, message: &Message) -> std::io::Result<()> {
+	pub(crate) async fn send(&self, message: &Message, offset: usize) -> std::io::Result<()> {
+		let header = u32::try_from(message.data().len()).map_err(std::io::Error::other)?.to_be_bytes();
+		let mut frame = frame::PendingFrame::resume(&header, message.data(), offset)?;
 		loop {
 			let mut guard = self.io.writable().await?;
-			// `try_io` clears the readiness flag itself when the closure reports
-			// WouldBlock, so there is no manual clear_ready to forget
-			match guard.try_io(|inner| send_now(inner.get_ref().as_fd(), message)) {
-				Ok(result) => return result,
-				Err(_would_block) => continue,
+			match guard.try_io(|inner| frame.send_part(|parts, attach| {
+				send_part(inner.get_ref().as_fd(), parts, message, attach)
+			})) {
+				Ok(Ok(true)) => return Ok(()),
+				Ok(Ok(false)) | Err(_) => continue,
+				Ok(Err(error)) => return Err(error),
 			}
 		}
 	}
@@ -466,6 +427,38 @@ impl Reactive {
 		}
 	}
 
+	pub(crate) async fn recv_frame(&self, buf: &mut [u8], control: &mut [MaybeUninit<u8>]) -> std::io::Result<Option<Received>> {
+		use std::io::{Error, ErrorKind};
+		let mut header = [0u8; size_of::<u32>()];
+		let first = self.recv(&mut header, control).await?;
+		if first.bytes == 0 {
+			return Ok(None);
+		}
+		let mut filled = first.bytes;
+		while filled < header.len() {
+			filled += self.recv_continuation(&mut header[filled..], control, &first).await?;
+		}
+		let size = u32::from_be_bytes(header) as usize;
+		let payload = buf.get_mut(..size).ok_or_else(|| Error::new(ErrorKind::InvalidData, "oversized application frame"))?;
+		let mut filled = 0;
+		while filled < size {
+			filled += self.recv_continuation(&mut payload[filled..], control, &first).await?;
+		}
+		Ok(Some(Received { bytes: size, ..first }))
+	}
+
+	async fn recv_continuation(&self, buf: &mut [u8], control: &mut [MaybeUninit<u8>], first: &Received) -> std::io::Result<usize> {
+		use std::io::{Error, ErrorKind};
+		let part = self.recv(buf, control).await?;
+		if part.bytes == 0 {
+			return Err(ErrorKind::UnexpectedEof.into());
+		}
+		if !part.fds.is_empty() || part.creds != first.creds {
+			return Err(Error::new(ErrorKind::InvalidData, "inconsistent application frame metadata"));
+		}
+		Ok(part.bytes)
+	}
+
 	/// parks until the far end of this socket is gone
 	///
 	/// `epoll` reports `EPOLLHUP`/`EPOLLERR` regardless of the interest mask, so a
@@ -488,13 +481,4 @@ impl Reactive {
 		}
 	}
 
-	pub(crate) async fn accept(&self) -> std::io::Result<OwnedFd> {
-		loop {
-			let mut guard = self.io.readable().await?;
-			match guard.try_io(|inner| accept_now(inner.get_ref().as_fd())) {
-				Ok(result) => return result,
-				Err(_would_block) => continue,
-			}
-		}
-	}
 }

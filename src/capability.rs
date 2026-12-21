@@ -5,12 +5,11 @@ use crate::{
 	error::{SendError, TrySendError},
 	message::Message,
 	outbox::Outbox,
-	wire::{self, Reactive, maximize_fd_limit_lazy},
+	wire::{self, maximize_fd_limit_lazy},
 };
 use dashmap::{DashMap, mapref::entry::Entry};
 use std::{
 	fs::File,
-	mem::MaybeUninit,
 	os::fd::{AsFd, BorrowedFd, OwnedFd},
 	path::{Path, PathBuf},
 	sync::{Arc, LazyLock, OnceLock, Weak},
@@ -27,7 +26,7 @@ use tokio_util::task::AbortOnDrop;
 /// back out once it is free, so an entry that outlived its socket would not merely be
 /// stale, it would eventually name somebody else's — which is the whole reason
 /// [`RefInner::drop`] unfiles itself before its descriptor closes.
-pub(crate) type SocketId = (u64, u64);
+pub(crate) type SocketId = (rustix::fs::Dev, u64);
 
 /// every live `Ref`, by the socket it sends to
 ///
@@ -165,13 +164,21 @@ impl RefFsBinding {
 			std::io::Error::new(std::io::ErrorKind::AddrInUse, "unable to acquire lock file")
 		})?;
 		_ = std::fs::remove_file(path.as_ref());
-		let accept_fd = Reactive::new(wire::bind(path.as_ref())?)?;
+		let listener = wire::bind(path.as_ref())?;
 		let _task = AbortOnDrop::new(
 			tokio::spawn(async move {
-				while let Ok(fd) = accept_fd.accept().await.and_then(Reactive::new) {
-					let mut message = Message::from_data(vec![]);
-					message.add_ref(&node_ref);
-					_ = fd.send(&message).await;
+				loop {
+					match listener.accept().await {
+						Ok((stream, _)) => {
+							if let Err(error) = wire::publish(&stream, node_ref.as_fd()).await {
+								eprintln!("strong-ipc: publishing capability failed: {error}");
+							}
+						}
+						Err(error) => {
+							eprintln!("strong-ipc: accepting capability lookup failed: {error}");
+							break;
+						}
+					}
 				}
 			})
 			.abort_handle(),
@@ -223,24 +230,7 @@ impl Ref {
 	/// message with [`Message::add_ref`]
 	pub async fn connect<P: AsRef<Path>>(path: P) -> std::io::Result<Self> {
 		maximize_fd_limit_lazy();
-		// `connect` on an AF_UNIX socket completes without blocking unless the listener's
-		// backlog is full, in which case it reports `WouldBlock` and the caller retries —
-		// the connection is not queued, so there is nothing to wait on
-		// TODO: retry this with a wait?
-		let fd = wire::connect(path.as_ref()).and_then(Reactive::new)?;
-		let mut ancillary = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
-		let fd = fd
-			.recv(&mut [], &mut ancillary)
-			.await?
-			.fds
-			.into_iter()
-			.next()
-			.ok_or(std::io::Error::new(
-				std::io::ErrorKind::UnexpectedEof,
-				"Failed to read Ref fd",
-			))?;
-
-		Ok(Self::from_fd(fd))
+		Ok(Self::from_fd(wire::connect(path.as_ref()).await?))
 	}
 	/// wraps an fd received over `SCM_RIGHTS`
 	///
@@ -476,9 +466,8 @@ impl Ref {
 
 	/// hands `message` to the peer without ever blocking the caller
 	///
-	/// tries the syscall inline first, so in the common case there is no channel, no
-	/// task wakeup and no scheduler hop. only a socket that is genuinely backed up falls
-	/// through to the queue, and only a full queue gives `Full` back.
+	/// The first send opens the holder stream. Once it is ready, an uncontended
+	/// send writes inline and queues any bytes left over after a partial write.
 	///
 	/// prefer [`Ref::send`] unless you genuinely cannot wait — a caller that spins on
 	/// `Full` is busy-waiting, where `send` parks until there is room.
@@ -492,27 +481,12 @@ impl Ref {
 		// refused here rather than at the syscall, so an oversized message never reaches
 		// the wire and is never mistaken for a dead peer. the receiving side sizes its
 		// buffer to exactly this limit, which is what makes truncation unreachable
-		if message.data().len() > wire::MAX_MESSAGE_SIZE {
+		if message.data().len() > wire::MAX_MESSAGE_SIZE || message.fds().len() > wire::MAX_FDS {
 			return Err(TrySendError::TooLarge(message));
 		}
-		// a backlog can only exist if something already built the outbox, so an untouched
-		// ref answers this with one relaxed load and no indirection
-		let backed_up = self.inner.outbox.get().is_some_and(Outbox::is_backed_up);
-		// a message with more fds than one `SCM_RIGHTS` can carry would fail the inline
-		// build; leave it to the task so oversized sends fail exactly as they used to
-		let inline_ok = message.fds().len() <= wire::MAX_FDS && !backed_up;
-		if inline_ok {
-			match wire::send_now(self.inner.fd.as_fd(), &message) {
-				Ok(()) => return Ok(()),
-				Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-					// socket buffer is full, so fall through and let the task drain it
-				}
-				// the peer is gone or the socket is broken. a `Ref` that can't reach its
-				// node is as dead as a closed channel, so report it the same way
-				Err(_) => return Err(TrySendError::Closed(message)),
-			}
+		if self.is_dead() {
+			return Err(TrySendError::Closed(message));
 		}
-		// first time we've needed the queue on this ref, so pay for it now
 		let Ok(outbox) = self.inner.outbox() else {
 			return Err(TrySendError::Closed(message));
 		};

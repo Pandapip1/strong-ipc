@@ -7,7 +7,7 @@ use crate::{
 	message::FdVec,
 	wire::{self, MAX_ANCILLARY_BUFFER_SIZE, MAX_MESSAGE_SIZE, Reactive, maximize_fd_limit_lazy},
 };
-use rustix::net::UCred;
+use crate::UCred;
 use std::{mem::MaybeUninit, ops::Deref, os::fd::AsFd, sync::Arc};
 use tokio_util::task::AbortOnDrop;
 
@@ -51,7 +51,6 @@ impl<H: Handler> Node<H> {
 	pub fn new_raw(handler: Arc<H>) -> Result<(Node<H>, Ref), NodeError> {
 		maximize_fd_limit_lazy();
 		let (tx, rx) = wire::socketpair()?;
-		wire::enable_credentials(rx.as_fd());
 		// built out here, not in the task: `AsyncFd::new` needs runtime context, and
 		// failing to register should be this call's error rather than a task that dies
 		let socket = Reactive::new(rx)?;
@@ -72,7 +71,9 @@ impl<H: Handler> Node<H> {
 				// ends on every path that ends this node, `to_service` included
 				#[cfg(feature = "local-handlers")]
 				let _local = local;
-				recv_loop(handler, socket).await
+				if let Err(error) = recv_loop(handler, socket).await {
+					eprintln!("strong-ipc: node receiver stopped: {error}");
+				}
 			}
 		});
 		Ok((
@@ -229,26 +230,44 @@ impl<H: Handler> Deref for Node<H> {
 /// a peer *not* using this crate is a different matter — the kernel would let it send up
 /// to `SO_SNDBUF` — so `MSG_TRUNC` is still requested and an oversized message is
 /// reported and dropped rather than delivered as a silently shortened payload
-async fn recv_loop<H: Handler>(handler: Arc<H>, socket: Reactive) -> std::io::Result<()> {
-	let mut buf = vec![0u8; MAX_MESSAGE_SIZE];
-	let mut control = vec![MaybeUninit::uninit(); MAX_ANCILLARY_BUFFER_SIZE];
-
+async fn recv_loop<H: Handler>(handler: Arc<H>, authority: Reactive) -> std::io::Result<()> {
+	let mut holders = tokio::task::JoinSet::new();
+	let handler = Arc::new(tokio::sync::Mutex::new(handler));
 	loop {
-		let received = socket.recv(&mut buf, &mut control).await?;
-		if received.bytes == 0 {
-			return Ok(());
+		tokio::select! {
+			holder = authority.accept_holder() => {
+				let endpoint = match holder {
+					Ok(fd) => match wire::credentials::enable(fd.as_fd()).and_then(|()| Reactive::new(fd)) {
+						Ok(endpoint) => endpoint,
+						Err(error) => {
+							eprintln!("strong-ipc: configuring holder stream failed: {error}");
+							continue;
+						}
+					},
+					Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
+					Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+						eprintln!("strong-ipc: rejected holder registration: {error}");
+						continue;
+					}
+					Err(error) => return Err(error),
+				};
+				let handler = handler.clone();
+				holders.spawn(async move {
+					let mut data = vec![0; MAX_MESSAGE_SIZE];
+					let mut control = vec![MaybeUninit::uninit(); MAX_ANCILLARY_BUFFER_SIZE];
+					while let Some(frame) = endpoint.recv_frame(&mut data, &mut control).await? {
+						handler.lock().await.handle(&mut data[..frame.bytes], frame.fds, frame.creds).await;
+					}
+					Ok::<(), std::io::Error>(())
+				});
+			}
+			Some(result) = holders.join_next(), if !holders.is_empty() => {
+				if let Err(error) = result? { eprintln!("strong-ipc: application receive failed: {error}"); }
+			}
 		}
-		if received.truncated(buf.len()) {
-			// only reachable from a peer that isn't going through `Ref::try_send`
-			eprintln!(
-				"strong-ipc: dropped a {} B message from a peer ignoring the {} B limit",
-				received.bytes, MAX_MESSAGE_SIZE
-			);
-			continue;
-		}
-
-		handler
-			.handle(&mut buf[..received.bytes], received.fds, received.creds)
-			.await;
 	}
+	while let Some(result) = holders.join_next().await {
+		if let Err(error) = result? { eprintln!("strong-ipc: application receive failed: {error}"); }
+	}
+	Ok(())
 }

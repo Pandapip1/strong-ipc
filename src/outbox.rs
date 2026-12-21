@@ -1,12 +1,4 @@
-//! the backlog a [`Ref`] grows only once its socket has actually backed up
-//!
-//! building this is the expensive half of a `Ref`: a reactor registration (one
-//! `epoll_ctl`, and another when it drops), a channel, and a spawned task. none of it is
-//! touched while `sendmsg` keeps succeeding inline, and a `Ref` that is only ever sent to
-//! at a sane rate never builds it at all — which matters because a `Ref` is constructed
-//! for *every capability received*, so this used to be per-message cost.
-//!
-//! [`Ref`]: crate::Ref
+//! The private holder stream and its bounded queue of pending application frames.
 
 use crate::{
 	error::{SendError, TrySendError},
@@ -14,10 +6,10 @@ use crate::{
 	wire::Reactive,
 };
 use std::{
-	os::fd::OwnedFd,
+	os::fd::{AsFd, OwnedFd},
 	sync::{
 		Arc,
-		atomic::{AtomicUsize, Ordering},
+		atomic::{AtomicBool, AtomicUsize, Ordering},
 	},
 };
 use tokio::sync::mpsc;
@@ -26,7 +18,9 @@ use tokio::sync::mpsc;
 const DEPTH: usize = 8;
 
 pub(crate) struct Outbox {
-	sender: mpsc::Sender<Message>,
+	sender: mpsc::Sender<(Message, usize)>,
+	inline: std::sync::Mutex<OwnedFd>,
+	ready: Arc<AtomicBool>,
 	/// messages handed to the drain task that aren't on the wire yet
 	///
 	/// gates the inline fast path in [`crate::Ref::try_send`]: while anything is
@@ -53,9 +47,11 @@ impl Outbox {
 		// runtime *context*, and holding a `Handle` is not the same thing. without it a
 		// `try_send` from a non-runtime thread panics with "there is no reactor
 		// running" the moment its socket backs up
-		let socket = {
+		let (authority, socket, inline, node_end) = {
 			let _guard = runtime.enter();
-			Reactive::new(fd.try_clone()?)?
+			let (holder, node_end) = crate::wire::socketpair()?;
+			crate::wire::credentials::enable(node_end.as_fd())?;
+			(Reactive::new(fd.try_clone()?)?, Reactive::new(holder.try_clone()?)?, holder, node_end)
 		};
 
 		let (sender, receiver) = mpsc::channel(DEPTH);
@@ -63,8 +59,22 @@ impl Outbox {
 		// deliberately not an AbortOnDrop: once the last `Ref` goes, mpsc closes the
 		// channel but still drains what's queued before `recv()` gives `None`. aborting
 		// would race with in-flight sends and lose them
-		runtime.spawn(Self::drain(receiver, socket, pending.clone()));
-		Ok(Self { sender, pending })
+		let queued = pending.clone();
+		let ready = Arc::new(AtomicBool::new(false));
+		let active = ready.clone();
+		runtime.spawn(async move {
+			let result = async {
+				authority.open_holder(std::os::fd::AsFd::as_fd(&node_end)).await?;
+				drop(node_end);
+				drop(authority);
+				active.store(true, Ordering::Release);
+				Self::drain(receiver, socket, queued).await
+			}.await;
+			if let Err(error) = result {
+				eprintln!("strong-ipc: application send failed: {error}");
+			}
+		});
+		Ok(Self { sender, pending, inline: std::sync::Mutex::new(inline), ready })
 	}
 
 	/// is anything still waiting to reach the wire?
@@ -72,25 +82,31 @@ impl Outbox {
 	/// while this is true the inline fast path must stay shut, or a new message would
 	/// overtake one already queued
 	pub(crate) fn is_backed_up(&self) -> bool {
-		self.pending.load(Ordering::Relaxed) != 0
+		self.pending.load(Ordering::Acquire) != 0
 	}
 
 	/// queue `message` behind whatever is already waiting, or give it straight back
 	#[allow(clippy::result_large_err)]
 	pub(crate) fn push(&self, message: Message) -> Result<(), TrySendError> {
-		// claimed before the push so a concurrent fast path sees us coming and queues
-		// behind us instead of jumping the line
-		self.pending.fetch_add(1, Ordering::Relaxed);
-		match self.sender.try_send(message) {
-			Ok(()) => Ok(()),
-			Err(e) => {
-				self.pending.fetch_sub(1, Ordering::Relaxed);
-				Err(match e {
-					mpsc::error::TrySendError::Full(m) => TrySendError::Full(m),
-					mpsc::error::TrySendError::Closed(m) => TrySendError::Closed(m),
-				})
+		let inline = self.inline.lock().expect("application stream lock poisoned");
+		let permit = match self.sender.try_reserve() {
+			Ok(permit) => permit,
+			Err(mpsc::error::TrySendError::Full(())) => return Err(TrySendError::Full(message)),
+			Err(mpsc::error::TrySendError::Closed(())) => return Err(TrySendError::Closed(message)),
+		};
+		let offset = if self.ready.load(Ordering::Acquire) && !self.is_backed_up() {
+			match crate::wire::send_now(inline.as_fd(), &message) {
+				Ok((true, _)) => return Ok(()),
+				Ok((false, offset)) => offset,
+				Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => 0,
+				Err(_) => return Err(TrySendError::Closed(message)),
 			}
-		}
+		} else {
+			0
+		};
+		self.pending.fetch_add(1, Ordering::Relaxed);
+		permit.send((message, offset));
+		Ok(())
 	}
 
 	/// queue `message`, waiting for room if the queue is full
@@ -103,27 +119,31 @@ impl Outbox {
 			return Err(SendError::Closed(message));
 		};
 		self.pending.fetch_add(1, Ordering::Relaxed);
-		permit.send(message);
+		let _guard = self.inline.lock().expect("application stream lock poisoned");
+		permit.send((message, 0));
 		Ok(())
 	}
 
 	async fn drain(
-		mut message_rx: mpsc::Receiver<Message>,
+		mut message_rx: mpsc::Receiver<(Message, usize)>,
 		socket: Reactive,
 		pending: Arc<AtomicUsize>,
 	) -> std::io::Result<()> {
 		loop {
-			let Some(message) = message_rx.recv().await else {
+			let Some((message, offset)) = message_rx.recv().await else {
 				return Ok(());
 			};
 			// the same `wire::send_now` the inline fast path uses, with readiness in
 			// front of it — one implementation, so the two paths cannot drift apart
-			let result = socket.send(&message).await;
+			let result = socket.send(&message, offset).await;
 			// released only now, so the fast path stays shut until this really is on the
 			// wire. on error too — the message is gone either way, and leaving the count
 			// raised would wedge the fast path forever
-			pending.fetch_sub(1, Ordering::Relaxed);
-			result?;
+			if let Err(error) = result {
+				message_rx.close();
+				return Err(error);
+			}
+			pending.fetch_sub(1, Ordering::Release);
 		}
 	}
 }

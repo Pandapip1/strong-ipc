@@ -458,6 +458,12 @@ impl Reactive {
 		Ok(part.bytes)
 	}
 
+	pub(crate) async fn finish(&self) -> std::io::Result<()> {
+		net::shutdown(self.io.get_ref().as_fd(), net::Shutdown::Write)?;
+		self.hangup().await;
+		Ok(())
+	}
+
 	/// parks until the far end of this socket is gone
 	///
 	/// `epoll` reports `EPOLLHUP`/`EPOLLERR` regardless of the interest mask, so a

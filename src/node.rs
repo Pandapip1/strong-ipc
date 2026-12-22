@@ -216,20 +216,22 @@ impl<H: Handler> Deref for Node<H> {
 	}
 }
 
-/// the one spot where a message on the wire becomes a handler call
-///
-/// free-standing since node and boundnode share no type, they just both need something
-/// to feed a handler. `Ok` means the peer hung up, not an error, though that's just a
-/// zero-length read, same as an empty message, so sending one looks like a disconnect.
-///
-/// both buffers are fixed and neither can be overrun by a peer using this crate:
-/// [`MAX_MESSAGE_SIZE`] is refused at send, and the control buffer is sized for
-/// `MAX_FDS`. That is what makes the receive path one syscall with no size probe in
-/// front of it, and what keeps the per-node footprint a constant.
-///
-/// a peer *not* using this crate is a different matter — the kernel would let it send up
-/// to `SO_SNDBUF` — so `MSG_TRUNC` is still requested and an oversized message is
-/// reported and dropped rather than delivered as a silently shortened payload
+enum StreamEnd {
+	HolderClosed,
+	NodeClosed,
+}
+
+fn ends_node(result: std::io::Result<StreamEnd>) -> bool {
+	match result {
+		Ok(StreamEnd::NodeClosed) => true,
+		Ok(StreamEnd::HolderClosed) => false,
+		Err(error) => {
+			eprintln!("strong-ipc: application receive failed: {error}");
+			false
+		}
+	}
+}
+
 async fn recv_loop<H: Handler>(handler: Arc<H>, authority: Reactive) -> std::io::Result<()> {
 	let mut holders = tokio::task::JoinSet::new();
 	let handler = Arc::new(tokio::sync::Mutex::new(handler));
@@ -256,18 +258,19 @@ async fn recv_loop<H: Handler>(handler: Arc<H>, authority: Reactive) -> std::io:
 					let mut data = vec![0; MAX_MESSAGE_SIZE];
 					let mut control = vec![MaybeUninit::uninit(); MAX_ANCILLARY_BUFFER_SIZE];
 					while let Some(frame) = endpoint.recv_frame(&mut data, &mut control).await? {
+						if frame.bytes == 0 { return Ok(StreamEnd::NodeClosed); }
 						handler.lock().await.handle(&mut data[..frame.bytes], frame.fds, frame.creds).await;
 					}
-					Ok::<(), std::io::Error>(())
+					Ok::<_, std::io::Error>(StreamEnd::HolderClosed)
 				});
 			}
 			Some(result) = holders.join_next(), if !holders.is_empty() => {
-				if let Err(error) = result? { eprintln!("strong-ipc: application receive failed: {error}"); }
+				if ends_node(result?) { return Ok(()); }
 			}
 		}
 	}
 	while let Some(result) = holders.join_next().await {
-		if let Err(error) = result? { eprintln!("strong-ipc: application receive failed: {error}"); }
+		if ends_node(result?) { return Ok(()); }
 	}
 	Ok(())
 }

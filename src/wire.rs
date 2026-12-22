@@ -341,12 +341,8 @@ pub(crate) fn recv_now(
 /// one `ppoll` with a zero timeout — no reactor, no registration, no allocation, which
 /// is what lets a [`Ref`] answer this without giving up its unregistered fast path.
 ///
-/// `POLLHUP` and `POLLERR` are reported whether or not you ask for them, so the requested
-/// event set is empty on purpose: this asks the kernel for the socket's *state*, not for
-/// readiness, and pending unread data never makes it say yes. When the peer of an
-/// `AF_UNIX` socket closes, the kernel sets our end's shutdown mask outright, which is
-/// what shows up here as `POLLHUP`; unread data still queued when it went turns into
-/// `ECONNRESET`, hence `POLLERR` too.
+/// Register read interest to observe a stream hangup. Ordinary readable data
+/// is still live: only hangup, error and invalid descriptor indicate death.
 ///
 /// this is one-way — a socket that reports dead never comes back — so the answer does not
 /// go stale on you. False *negatives* are still possible for a moment: the peer may be
@@ -354,7 +350,7 @@ pub(crate) fn recv_now(
 ///
 /// [`Ref`]: crate::Ref
 pub(crate) fn is_hung_up(fd: BorrowedFd<'_>) -> bool {
-	let mut poll_fds = [PollFd::new(&fd, PollFlags::empty())];
+	let mut poll_fds = [PollFd::new(&fd, PollFlags::IN)];
 	match rustix::event::poll(&mut poll_fds, Some(&Timespec::default())) {
 		// a socket we cannot poll is not evidence of a dead peer, so say nothing
 		Err(_) => false,

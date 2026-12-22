@@ -70,6 +70,7 @@ pub use wire::{
 /// dependencies — the type appears in the trait, so it is part of this crate's API
 /// whether or not we own it
 pub use wire::credentials::UCred;
+pub use tokio::net::unix::UCred as ConnectionPeerCredentials;
 
 #[cfg(test)]
 mod tests {

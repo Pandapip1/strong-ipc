@@ -225,8 +225,11 @@ pub(crate) fn bind(path: &Path) -> std::io::Result<tokio::net::UnixListener> {
 	tokio::net::UnixListener::bind(path)
 }
 
-pub(crate) async fn connect(path: &Path) -> std::io::Result<OwnedFd> {
-	let stream = tokio::net::UnixStream::connect(path).await?;
+pub(crate) async fn connect(path: &Path) -> std::io::Result<tokio::net::UnixStream> {
+	tokio::net::UnixStream::connect(path).await
+}
+
+pub(crate) async fn lookup(stream: &tokio::net::UnixStream) -> std::io::Result<OwnedFd> {
 	stream.async_io(Interest::READABLE, || authority::receive(stream.as_fd(), CAPABILITY_TYPE)).await
 }
 

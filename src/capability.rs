@@ -230,7 +230,20 @@ impl Ref {
 	/// message with [`Message::add_ref`]
 	pub async fn connect<P: AsRef<Path>>(path: P) -> std::io::Result<Self> {
 		maximize_fd_limit_lazy();
-		Ok(Self::from_fd(wire::connect(path.as_ref()).await?))
+		let stream = wire::connect(path.as_ref()).await?;
+		Ok(Self::from_fd(wire::lookup(&stream).await?))
+	}
+
+	/// Returns the advertised capability and the kernel credentials of its named publisher.
+	/// The publisher may delegate a capability hosted by another process. The PID is
+	/// optional and describes this connection only.
+	pub async fn connect_with_peer_credentials<P: AsRef<Path>>(
+		path: P,
+	) -> std::io::Result<(Self, crate::ConnectionPeerCredentials)> {
+		maximize_fd_limit_lazy();
+		let stream = wire::connect(path.as_ref()).await?;
+		let credentials = stream.peer_cred()?;
+		Ok((Self::from_fd(wire::lookup(&stream).await?), credentials))
 	}
 	/// wraps an fd received over `SCM_RIGHTS`
 	///

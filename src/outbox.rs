@@ -66,7 +66,6 @@ impl Outbox {
 			let result = async {
 				authority.open_holder(std::os::fd::AsFd::as_fd(&node_end)).await?;
 				drop(node_end);
-				drop(authority);
 				active.store(true, Ordering::Release);
 				Self::drain(receiver, socket, queued).await
 			}.await;
@@ -131,7 +130,7 @@ impl Outbox {
 	) -> std::io::Result<()> {
 		loop {
 			let Some((message, offset)) = message_rx.recv().await else {
-				return Ok(());
+				return socket.finish().await;
 			};
 			// the same `wire::send_now` the inline fast path uses, with readiness in
 			// front of it — one implementation, so the two paths cannot drift apart

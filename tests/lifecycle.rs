@@ -75,6 +75,79 @@ impl Handler for Null {
 	async fn handle(&self, _d: &mut [u8], _f: FdVec, _c: Option<strong_ipc::UCred>) {}
 }
 
+const FIRST_PAYLOAD: &[u8] = b"queued application message";
+
+struct FirstReceiver(Mutex<Option<tokio::sync::oneshot::Sender<Vec<u8>>>>);
+
+impl Handler for FirstReceiver {
+	async fn handle(&self, data: &mut [u8], fds: FdVec, _: Option<strong_ipc::UCred>) {
+		assert!(fds.is_empty());
+		self.0
+			.lock()
+			.unwrap()
+			.take()
+			.unwrap()
+			.send(data.to_vec())
+			.unwrap();
+	}
+}
+
+#[derive(Default)]
+struct ReplyPeer(tokio::sync::Notify);
+
+impl Handler for ReplyPeer {
+	async fn handle(&self, _: &mut [u8], mut fds: FdVec, _: Option<strong_ipc::UCred>) {
+		let callback = Ref::from_owned_fd(fds.pop().unwrap());
+		assert!(fds.is_empty());
+		callback
+			.try_send(Message::from_data(FIRST_PAYLOAD.to_vec()))
+			.unwrap();
+		drop(callback);
+		self.0.notify_one();
+	}
+}
+
+#[tokio::test]
+async fn first_queued_message_reaches_node_before_last_ref_death() {
+	let (send, mut receive) = tokio::sync::oneshot::channel();
+	let (node, node_ref) = Node::new(FirstReceiver(Mutex::new(Some(send)))).unwrap();
+	node_ref
+		.try_send(Message::from_data(FIRST_PAYLOAD.to_vec()))
+		.unwrap();
+	drop(node_ref);
+	node.death_notification().await;
+	assert_eq!(receive.try_recv().unwrap(), FIRST_PAYLOAD);
+}
+
+async fn transferred_first_reply(retain: bool) {
+	let (send, mut receive) = tokio::sync::oneshot::channel();
+	let (node, callback) = Node::new(FirstReceiver(Mutex::new(Some(send)))).unwrap();
+	let (peer, peer_ref) = Node::new(ReplyPeer::default()).unwrap();
+	let mut request = Message::from_data(b"reply".to_vec());
+	request.add_ref(&callback);
+	peer_ref.try_send(request).unwrap();
+	let retained = retain.then_some(callback);
+	peer.handler().0.notified().await;
+	if let Some(callback) = retained {
+		assert_eq!(receive.await.unwrap(), FIRST_PAYLOAD);
+		drop(callback);
+		node.death_notification().await;
+	} else {
+		node.death_notification().await;
+		assert_eq!(receive.try_recv().unwrap(), FIRST_PAYLOAD);
+	}
+}
+
+#[tokio::test]
+async fn first_queued_reply_survives_transferred_ref_release() {
+	transferred_first_reply(false).await;
+}
+
+#[tokio::test]
+async fn first_queued_reply_reaches_retained_transferred_ref() {
+	transferred_first_reply(true).await;
+}
+
 fn numbered(seq: u32) -> Message {
 	let mut data = vec![0x5Au8; PAYLOAD];
 	data[..4].copy_from_slice(&seq.to_le_bytes());

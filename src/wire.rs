@@ -40,6 +40,14 @@ pub const MAX_FDS: usize = 253;
 
 const CAPABILITY_TYPE: SocketType = SocketType::STREAM;
 
+/// A private holder stream's setup acknowledgement.
+///
+/// Application frame lengths are bounded by [`MAX_MESSAGE_SIZE`], so this otherwise
+/// impossible length is reserved for the one setup frame that proves a transferred holder
+/// has been installed at the receiving node.  It is never exposed as an application
+/// message.
+const HOLDER_RECEIPT_ACK: u32 = u32::MAX;
+
 /// how many descriptors a message is expected to carry in the common case
 ///
 /// sizes the inline capacity of [`crate::FdVec`] and `Message`'s descriptor list, and the
@@ -387,6 +395,70 @@ impl Reactive {
 		self.io.async_io(Interest::READABLE, |fd| authority::receive(fd.as_fd(), CAPABILITY_TYPE)).await
 	}
 
+	pub(crate) fn as_fd(&self) -> BorrowedFd<'_> {
+		self.io.get_ref().as_fd()
+	}
+
+	/// Sends the private holder setup acknowledgement.
+	///
+	/// This is deliberately a reserved framed control value rather than an empty
+	/// application message: empty application messages already mean that the node closed.
+	pub(crate) async fn send_holder_receipt_ack(&self) -> std::io::Result<()> {
+		let acknowledgement = HOLDER_RECEIPT_ACK.to_be_bytes();
+		self.send_control(&acknowledgement).await
+	}
+
+	/// Waits until the receiving node proves that it installed a transferred holder.
+	///
+	/// No application data may be sent on the opposite holder end before this succeeds.
+	/// EOF and any other frame are setup failures, so the caller cannot accidentally drain
+	/// queued application data on a half-registered capability.
+	pub(crate) async fn wait_holder_receipt_ack(&self) -> std::io::Result<()> {
+		use std::io::{Error, ErrorKind};
+		let mut header = [0u8; size_of::<u32>()];
+		let mut control = vec![MaybeUninit::uninit(); MAX_ANCILLARY_BUFFER_SIZE];
+		let first = self.recv(&mut header, &mut control).await?;
+		if first.bytes == 0 {
+			return Err(ErrorKind::UnexpectedEof.into());
+		}
+		if !first.fds.is_empty() {
+			return Err(Error::new(
+				ErrorKind::InvalidData,
+				"holder receipt acknowledgement carried descriptors",
+			));
+		}
+		let mut filled = first.bytes;
+		while filled < header.len() {
+			filled += self.recv_continuation(&mut header[filled..], &mut control, &first).await?;
+		}
+		if u32::from_be_bytes(header) != HOLDER_RECEIPT_ACK {
+			return Err(Error::new(
+				ErrorKind::InvalidData,
+				"expected holder receipt acknowledgement",
+			));
+		}
+		Ok(())
+	}
+
+	async fn send_control(&self, header: &[u8]) -> std::io::Result<()> {
+		let mut frame = frame::PendingFrame::new(header, &[])?;
+		loop {
+			let mut guard = self.io.writable().await?;
+			match guard.try_io(|inner| frame.send_part(|parts, _attach| {
+				net::sendmsg(
+					inner.get_ref().as_fd(),
+					parts,
+					&mut SendAncillaryBuffer::default(),
+					descriptors::SEND_FLAGS,
+				)
+			})) {
+				Ok(Ok(true)) => return Ok(()),
+				Ok(Ok(false)) | Err(_) => continue,
+				Ok(Err(error)) => return Err(error),
+			}
+		}
+	}
+
 	/// waits for room, then sends
 	///
 	/// the same `send_now` the inline fast path uses, with readiness in front of it
@@ -486,4 +558,35 @@ impl Reactive {
 		}
 	}
 
+}
+
+#[cfg(test)]
+mod reactive_tests {
+	use super::*;
+
+	#[tokio::test]
+	async fn holder_receipt_ack_is_a_reserved_setup_frame() {
+		let (sender, receiver) = socketpair().unwrap();
+		let sender = Reactive::new(sender).unwrap();
+		let receiver = Reactive::new(receiver).unwrap();
+		let (received, sent) = tokio::join!(
+			sender.wait_holder_receipt_ack(),
+			receiver.send_holder_receipt_ack(),
+		);
+		received.unwrap();
+		sent.unwrap();
+	}
+
+	#[tokio::test]
+	async fn holder_receipt_ack_rejects_an_application_frame() {
+		let (sender, receiver) = socketpair().unwrap();
+		let sender = Reactive::new(sender).unwrap();
+		let receiver = Reactive::new(receiver).unwrap();
+		let (received, sent) = tokio::join!(
+			sender.wait_holder_receipt_ack(),
+			receiver.send(&Message::from_data(Vec::new()), 0),
+		);
+		sent.unwrap();
+		assert_eq!(received.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+	}
 }

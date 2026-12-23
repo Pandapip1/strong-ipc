@@ -240,7 +240,13 @@ async fn recv_loop<H: Handler>(handler: Arc<H>, authority: Reactive) -> std::io:
 			holder = authority.accept_holder() => {
 				let endpoint = match holder {
 					Ok(fd) => match wire::credentials::enable(fd.as_fd()).and_then(|()| Reactive::new(fd)) {
-						Ok(endpoint) => endpoint,
+						Ok(endpoint) => {
+							if let Err(error) = endpoint.send_holder_receipt_ack().await {
+								eprintln!("strong-ipc: acknowledging holder registration failed: {error}");
+								continue;
+							}
+							endpoint
+						},
 						Err(error) => {
 							eprintln!("strong-ipc: configuring holder stream failed: {error}");
 							continue;

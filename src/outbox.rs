@@ -51,7 +51,12 @@ impl Outbox {
 			let _guard = runtime.enter();
 			let (holder, node_end) = crate::wire::socketpair()?;
 			crate::wire::credentials::enable(node_end.as_fd())?;
-			(Reactive::new(fd.try_clone()?)?, Reactive::new(holder.try_clone()?)?, holder, node_end)
+			(
+				Reactive::new(fd.try_clone()?)?,
+				Reactive::new(holder.try_clone()?)?,
+				holder,
+				Reactive::new(node_end)?,
+			)
 		};
 
 		let (sender, receiver) = mpsc::channel(DEPTH);
@@ -64,7 +69,8 @@ impl Outbox {
 		let active = ready.clone();
 		runtime.spawn(async move {
 			let result = async {
-				authority.open_holder(std::os::fd::AsFd::as_fd(&node_end)).await?;
+				authority.open_holder(node_end.as_fd()).await?;
+				node_end.wait_holder_receipt_ack().await?;
 				drop(node_end);
 				active.store(true, Ordering::Release);
 				Self::drain(receiver, socket, queued).await
